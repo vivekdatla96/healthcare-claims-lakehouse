@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import duckdb
@@ -43,3 +44,38 @@ def test_failed_load_is_rolled_back(con, landing):
         ingest_file(con, "claims", path)
     assert con.execute("SELECT count(*) FROM bronze.claims").fetchall()[0][0] == 0
     assert con.execute("SELECT count(*) FROM audit.ingest_log").fetchall()[0][0] == 0
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value", "message"),
+    [
+        ("claim_id", None, "Missing CDC key"),
+        ("claim_id", "  ", "Missing CDC key"),
+        ("_op", None, "Invalid CDC operation"),
+        ("_op", "X", "Invalid CDC operation"),
+        ("_seq", None, "positive CDC sequence"),
+        ("_seq", 0, "positive CDC sequence"),
+        ("_ts", None, "Missing CDC timestamp"),
+    ],
+)
+def test_invalid_cdc_file_rolls_back_and_can_be_retried(con, landing, field, bad_value, message):
+    ensure_bronze_tables(con)
+    path = landing / "claims" / "batch_0000.jsonl"
+    path.parent.mkdir(parents=True)
+    # A delete can carry only the key and CDC metadata.
+    valid = {"claim_id": "C1", "_op": "D", "_seq": 1, "_ts": "2024-01-01T00:00:00"}
+    invalid = {**valid, "claim_id": "C2", "_seq": 2}
+    if bad_value is None:
+        del invalid[field]
+    else:
+        invalid[field] = bad_value
+    path.write_text(f"{json.dumps(valid)}\n{json.dumps(invalid)}\n", encoding="utf-8")
+
+    with pytest.raises(duckdb.Error, match=message):
+        ingest_file(con, "claims", path)
+    assert con.execute("SELECT count(*) FROM bronze.claims").fetchone() == (0,)
+    assert con.execute("SELECT count(*) FROM audit.ingest_log").fetchone() == (0,)
+
+    path.write_text(f"{json.dumps(valid)}\n", encoding="utf-8")
+    assert ingest_file(con, "claims", path).rows == 1
+    assert ingest_file(con, "claims", path).skipped

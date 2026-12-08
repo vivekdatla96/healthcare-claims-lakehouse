@@ -80,6 +80,10 @@ cd dbt && dbt build --profiles-dir .
 
 Run it twice: the second run loads 0 files and applies 0 changes.
 
+Each incoming CDC row needs a nonblank entity key, an operation of `I`, `U`, or `D`,
+a positive sequence number, and a timestamp. An invalid row rolls back its entire file.
+Correct the file in the landing directory and rerun ingestion to load it.
+
 `gold.fct_claims` is incremental. After changing its columns, or on a warehouse built before it
 became incremental, rebuild it once with `dbt build --full-refresh --profiles-dir .`.
 
