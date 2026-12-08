@@ -15,7 +15,7 @@ from pathlib import Path
 import duckdb
 
 from .config import ENTITIES
-from .schemas import full_schema
+from .schemas import PRIMARY_KEYS, full_schema
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +63,7 @@ def ingest_file(con: duckdb.DuckDBPyConnection, entity: str, path: Path) -> Inge
         return IngestResult(entity, str(path), 0, skipped=True)
 
     schema = full_schema(entity)
+    key = PRIMARY_KEYS[entity]
     columns_struct = "{" + ", ".join(f"'{c}': '{t}'" for c, t in schema.items()) + "}"
     col_list = ", ".join(schema)
 
@@ -70,7 +71,15 @@ def ingest_file(con: duckdb.DuckDBPyConnection, entity: str, path: Path) -> Inge
     try:
         rows = con.execute(f"""
             INSERT INTO bronze.{entity} ({col_list}, _source_file, _ingested_at)
-            SELECT {col_list}, ?, current_timestamp
+            SELECT * REPLACE (
+                CASE
+                    WHEN {key} IS NULL OR trim({key}) = '' THEN error('Missing CDC key: {key}')
+                    WHEN _op IS NULL OR _op NOT IN ('I', 'U', 'D') THEN error('Invalid CDC operation: _op')
+                    WHEN _seq IS NULL OR _seq <= 0 THEN error('Expected a positive CDC sequence: _seq')
+                    WHEN _ts IS NULL THEN error('Missing CDC timestamp: _ts')
+                    ELSE _op
+                END AS _op
+            ), ?, current_timestamp
             FROM read_json(?, format = 'newline_delimited', columns = {columns_struct})
         """, [path.name, str(path)]).fetchall()[0][0]
         con.execute(
@@ -80,6 +89,7 @@ def ingest_file(con: duckdb.DuckDBPyConnection, entity: str, path: Path) -> Inge
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")
+        log.error("rolled back load of %s into bronze.%s", path, entity)
         raise
     log.info("loaded %s rows from %s into bronze.%s", rows, path.name, entity)
     return IngestResult(entity, str(path), rows, skipped=False)
