@@ -130,3 +130,94 @@ def test_replayed_old_event_does_not_overwrite_newer_state(con, source, landing)
     results = {r.entity: r.changes for r in build_silver(con, SALT)}
     assert results["claims"] == 0
     assert _claim_status(con, "C00000001") == before
+
+
+def test_phi_only_member_update_does_not_open_new_scd2_version(con, source, landing):
+    land(landing, 0, source.snapshot(10, 3, 20))
+    _run(con, landing)
+    member_id = con.execute("SELECT min(member_id) FROM bronze.members").fetchone()[0]
+    before = con.execute("SELECT count(*) FROM silver.member_history").fetchone()[0]
+
+    con.execute("""
+        INSERT INTO bronze.members
+        SELECT * REPLACE (
+            'U' AS _op,
+            'new.email@example.com' AS email,
+            '555-999-0000' AS phone,
+            (SELECT max(_seq) + 1 FROM bronze.members) AS _seq,
+            _ts + INTERVAL 1 DAY AS _ts,
+            'phi_only.jsonl' AS _source_file
+        )
+        FROM bronze.members WHERE member_id = ? ORDER BY _seq DESC LIMIT 1""", [member_id])
+    build_silver(con, SALT)
+
+    after = con.execute("SELECT count(*) FROM silver.member_history").fetchone()[0]
+    assert after == before
+
+
+def test_member_delete_stale_event_ignored_and_reenrollment_allowed(con, source, landing):
+    land(landing, 0, source.snapshot(10, 3, 20))
+    _run(con, landing)
+    member_id = con.execute("SELECT min(member_id) FROM bronze.members").fetchone()[0]
+    token = tokenize(member_id, SALT)
+    top_seq, base_ts = con.execute(
+        "SELECT max(_seq), max(_ts) FROM bronze.members"
+    ).fetchone()
+
+    # Delete the member at base_ts + 2 days.
+    con.execute("""
+        INSERT INTO bronze.members
+        SELECT * REPLACE (
+            'D' AS _op,
+            ? AS _seq,
+            ? + INTERVAL 2 DAY AS _ts,
+            'batch_0001.jsonl' AS _source_file
+        )
+        FROM bronze.members WHERE member_id = ? ORDER BY _seq DESC LIMIT 1""",
+                [top_seq + 1, base_ts, member_id])
+    build_silver(con, SALT)
+    assert con.execute(
+        "SELECT count(*) FROM silver.member_history WHERE member_token = ? AND is_current",
+        [token],
+    ).fetchone()[0] == 0
+
+    # A stale event timestamped before the deletion must not resurrect the member.
+    con.execute("""
+        INSERT INTO bronze.members
+        SELECT * REPLACE (
+            'U' AS _op,
+            ? AS _seq,
+            ? + INTERVAL 1 DAY AS _ts,
+            'batch_0002.jsonl' AS _source_file
+        )
+        FROM bronze.members WHERE member_id = ? ORDER BY _seq ASC LIMIT 1""",
+                [top_seq + 2, base_ts, member_id])
+    build_silver(con, SALT)
+    assert con.execute(
+        "SELECT count(*) FROM silver.member_history WHERE member_token = ? AND is_current",
+        [token],
+    ).fetchone()[0] == 0
+
+    # A genuine re-enrollment after the deletion opens a new non-overlapping version.
+    con.execute("""
+        INSERT INTO bronze.members
+        SELECT * REPLACE (
+            'I' AS _op,
+            'MEDICAID' AS plan_code,
+            ? AS _seq,
+            ? + INTERVAL 3 DAY AS _ts,
+            'batch_0003.jsonl' AS _source_file
+        )
+        FROM bronze.members WHERE member_id = ? ORDER BY _seq ASC LIMIT 1""",
+                [top_seq + 3, base_ts, member_id])
+    build_silver(con, SALT)
+
+    versions = con.execute(
+        "SELECT is_current, plan_code FROM silver.member_history "
+        "WHERE member_token = ? ORDER BY valid_from",
+        [token],
+    ).fetchall()
+    assert len(versions) == 2
+    assert versions[0][0] is False
+    assert versions[1] == (True, "MEDICAID")
+    assert all(r["passed"] for r in run_checks(con) if r["severity"] == "error")

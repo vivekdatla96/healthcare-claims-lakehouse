@@ -53,7 +53,7 @@ class SourceSystem:
 
     def _new_member(self) -> dict:
         n = len(self.members) + 1
-        dob = date(1940, 1, 1) + timedelta(days=self.rng.randint(0, 365 * 80))
+        dob = date(1930, 1, 1) + timedelta(days=self.rng.randint(0, 365 * 90))
         first, last = self.rng.choice(FIRST_NAMES), self.rng.choice(LAST_NAMES)
         member = {
             "member_id": f"M{n:06d}",

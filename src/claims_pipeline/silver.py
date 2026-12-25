@@ -176,7 +176,8 @@ def apply_members_scd2(con: duckdb.DuckDBPyConnection, salt: str) -> SilverResul
             FROM stg_members AS s
             WHERE h.member_token = s.member_token AND h.is_current
               AND s._seq > h._seq AND (s._op = 'D' OR s.attr_hash <> h.attr_hash)""")
-        # 2. open a new version for anything that no longer has a matching current row
+        # 2. open a new version for anything that no longer has a matching current row,
+        #    guarding against stale/out-of-order events resurrecting a deleted member
         con.execute("""
             INSERT INTO silver.member_history
             SELECT s.member_token, s.birth_year, s.gender, s.zip3, s.state, s.plan_code,
@@ -184,7 +185,14 @@ def apply_members_scd2(con: duckdb.DuckDBPyConnection, salt: str) -> SilverResul
             FROM stg_members AS s
             WHERE s._op <> 'D'
               AND NOT EXISTS (SELECT 1 FROM silver.member_history h
-                              WHERE h.member_token = s.member_token AND h.is_current)""")
+                              WHERE h.member_token = s.member_token AND h.is_current)
+              AND s._seq > coalesce(
+                  (SELECT max(h._seq) FROM silver.member_history h
+                   WHERE h.member_token = s.member_token), 0)
+              AND s._ts >= coalesce(
+                  (SELECT max(coalesce(h.valid_to, h.valid_from))
+                   FROM silver.member_history h
+                   WHERE h.member_token = s.member_token), TIMESTAMP '1900-01-01')""")
     _set_watermark(con, "members", since)
     return SilverResult("members", total, since)
 
