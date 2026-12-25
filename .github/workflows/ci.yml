@@ -25,4 +25,6 @@ jobs:
       - name: Incremental gold regression (CDC, no-op, full refresh)
         run: pytest -q tests/test_gold_incremental.py
       - name: End-to-end pipeline
-        run: make all
+        run: |
+          make all
+          PYTHONPATH=src python -m claims_pipeline status --json

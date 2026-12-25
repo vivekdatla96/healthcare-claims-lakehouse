@@ -20,14 +20,16 @@ flowchart LR
     SRC[(Claims source<br/>CDC: I/U/D + seq)] -->|JSONL batches| LZ[Landing zone]
     LZ -->|fingerprint + typed contract| B[Bronze<br/>append-only raw CDC]
     B -->|watermark, dedupe latest per key<br/>MERGE / SCD2, PHI tokenized| S[Silver<br/>current state + history]
-    S --> Q{Quality gate<br/>12 checks}
-    Q -- fail --> X[Stop run<br/>audit.dq_results]
-    Q -- pass --> G[Gold via dbt<br/>dims, fact, marts]
-    G --> T[dbt tests<br/>21 tests]
+    S --> Q{Quality gate<br/>15 checks}
+    Q -- fail --> X[Stop gold<br/>audit.dq_results]
+    Q -- all_done --> R[Data quality docs<br/>dq_report.html]
+    Q -- pass --> G[Gold via dbt<br/>dims, fact, 4 marts]
+    G --> T[dbt tests<br/>31 tests]
     subgraph Airflow DAG: claims_lakehouse_daily
       B
       S
       Q
+      R
       G
       T
     end
@@ -37,8 +39,8 @@ flowchart LR
 |-------|--------|--------------|
 | **Bronze** | `members`, `providers`, `claims` | Raw CDC appended as received. Explicit schemas (no inference). Each file is SHA-256 fingerprinted in `audit.ingest_log`, so reruns never duplicate rows. |
 | **Silver** | `claims`, `providers`, `member_history` | Incremental from a per-entity high-water mark. Latest change per key wins, `_seq` guards against out-of-order events, deletes are applied. Members are kept as **SCD Type 2**, applied one source batch at a time so no version is lost. |
-| **Quality** | `audit.dq_results` | Referential integrity, payment logic (paid <= allowed <= billed), SCD2 overlap detection, NPI format, and a check that **no raw PHI column exists in silver**. Error checks stop the DAG. |
-| **Gold** | `dim_member`, `dim_member_scd`, `dim_provider`, `fct_claims`, 2 marts | dbt models. `fct_claims` joins member attributes **as of the service date** (point-in-time), not as of today. |
+| **Quality** | `audit.dq_results` | Referential integrity, payment logic (0 <= paid <= allowed <= billed, denied claims have zero payout), SCD2 overlap detection, NPI format, Safe Harbor `zip3` masking, and a check that **no raw PHI column exists in silver**. Error checks stop gold; HTML data docs (`dq_report.html`) still render on every run. |
+| **Gold** | `dim_member`, `dim_member_scd`, `dim_provider`, `fct_claims`, 4 marts | dbt models. `fct_claims` joins member attributes **as of the service date** (point-in-time), not as of today. Marts cover monthly specialty spend, provider denial rates, plan utilization/cost-sharing, and clinical ICD-10/CPT cost drivers. |
 
 ## PHI handling
 
@@ -65,7 +67,7 @@ The gold dimensions are full rebuilds, so the 90+ rule applies on the next `dbt 
 
 ```bash
 pip install -r requirements.txt
-make all        # generate 3 CDC batches -> bronze -> silver -> quality -> dbt build
+make all        # generate 3 CDC batches -> bronze -> silver -> quality -> dbt build -> DQ docs
 make test       # pytest
 ```
 
@@ -76,6 +78,8 @@ export PYTHONPATH=src
 python -m claims_pipeline generate --batches 5 --claims 5000
 python -m claims_pipeline run
 cd dbt && dbt build --profiles-dir .
+python -m claims_pipeline report   # writes data/dq_report.html
+python -m claims_pipeline status   # row counts, watermarks, latest DQ gate
 ```
 
 Run it twice: the second run loads 0 files and applies 0 changes.
@@ -106,7 +110,8 @@ src/claims_pipeline/
   phi.py        tokenization and generalization
   silver.py     watermark-driven MERGE and SCD2
   quality.py    data quality gate with audit table
-  cli.py        generate | ingest | silver | quality | run
+  dq_docs.py    standalone HTML data quality docs from audit tables
+  cli.py        generate | ingest | silver | quality | report | status | run
 dbt/            gold models, marts, generic and singular tests
 airflow/dags/   daily DAG (Airflow 2.x and 3.x)
 tests/          pytest: CDC correctness against source truth, idempotency, SCD2, DQ gate
@@ -136,7 +141,7 @@ tests/          pytest: CDC correctness against source truth, idempotency, SCD2,
 - [ ] Kafka (Debezium) source in place of JSONL batches
 - [ ] Iceberg table format for bronze
 - [x] Incremental dbt model for `fct_claims` (rebuilds only claims whose claim, member history or provider changed)
-- [ ] Great Expectations style data docs for `audit.dq_results`
+- [x] Great Expectations style data docs for `audit.dq_results` (`claims report` / `make report`)
 
 ---
 Built by [Vivek Datla](https://github.com/vivekdatla96).
