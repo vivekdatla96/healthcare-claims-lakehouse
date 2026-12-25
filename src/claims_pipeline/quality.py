@@ -13,7 +13,11 @@ from dataclasses import dataclass
 
 import duckdb
 
+from .phi import RESTRICTED_ZIP3
+
 log = logging.getLogger(__name__)
+
+_RESTRICTED_ZIP3_SQL = ", ".join(f"'{z}'" for z in sorted(RESTRICTED_ZIP3))
 
 
 @dataclass(frozen=True)
@@ -36,9 +40,15 @@ CHECKS: list[Check] = [
     Check("claims_paid_le_allowed_le_billed", """
         SELECT count(*) FROM silver.claims
         WHERE paid_amount > allowed_amount OR allowed_amount > billed_amount"""),
+    Check("claims_amounts_non_negative", """
+        SELECT count(*) FROM silver.claims
+        WHERE billed_amount < 0 OR allowed_amount < 0 OR paid_amount < 0"""),
     Check("claims_paid_has_amounts", """
         SELECT count(*) FROM silver.claims
         WHERE claim_status = 'PAID' AND (paid_amount IS NULL OR allowed_amount IS NULL)"""),
+    Check("claims_denied_has_zero_paid", """
+        SELECT count(*) FROM silver.claims
+        WHERE claim_status = 'DENIED' AND coalesce(paid_amount, 0) > 0"""),
     Check("claims_valid_status", """
         SELECT count(*) FROM silver.claims
         WHERE claim_status NOT IN ('SUBMITTED', 'PENDED', 'PAID', 'DENIED')"""),
@@ -60,6 +70,9 @@ CHECKS: list[Check] = [
         WHERE table_schema = 'silver'
           AND column_name IN ('member_id', 'first_name', 'last_name', 'email', 'phone',
                               'date_of_birth', 'zip_code')"""),
+    Check("members_no_restricted_zip3", f"""
+        SELECT count(*) FROM silver.member_history
+        WHERE zip3 IN ({_RESTRICTED_ZIP3_SQL})"""),
     Check("claims_denial_rate_under_40pct", """
         SELECT CASE WHEN count(*) FILTER (WHERE claim_status = 'DENIED')
                          > 0.4 * nullif(count(*) FILTER (WHERE claim_status IN ('PAID','DENIED')), 0)
