@@ -5,6 +5,7 @@ from pathlib import Path
 from dbt.cli.main import dbtRunner
 
 from claims_pipeline.ingest import ingest_landing
+from claims_pipeline.phi import tokenize
 from claims_pipeline.quality import run_checks
 from claims_pipeline.silver import build_silver
 from claims_pipeline.warehouse import connect
@@ -18,6 +19,7 @@ def test_incremental_claims_matches_full_refresh(tmp_path, source, landing, monk
     monkeypatch.setenv("CLAIMS_WAREHOUSE", str(warehouse))
     monkeypatch.setenv("DBT_TARGET_PATH", str(tmp_path / "target"))
     monkeypatch.setenv("DBT_LOG_PATH", str(tmp_path / "logs"))
+
     # dbt must open its own connection, so close Python's connection before each run.
     def apply(batch_no, batch):
         land(landing, batch_no, batch)
@@ -53,3 +55,61 @@ def test_incremental_claims_matches_full_refresh(tmp_path, source, landing, monk
         assert rows() == incremental
         build("--full-refresh")
         assert rows() == incremental
+
+    # Provider attribute update (in_network flip) must propagate incrementally.
+    provider = next(iter(source.providers.values()))
+    provider["in_network"] = not provider["in_network"]
+    apply(4, {"members": [], "providers": [source._cdc("U", dict(provider))], "claims": []})
+    build()
+    incremental_after_provider = rows()
+    build("--full-refresh")
+    assert rows() == incremental_after_provider
+
+
+def test_gold_safe_harbor_90_plus_and_marts(tmp_path, source, landing, monkeypatch):
+    warehouse = tmp_path / "warehouse.duckdb"
+    project = Path(__file__).resolve().parents[1] / "dbt"
+    monkeypatch.setenv("CLAIMS_WAREHOUSE", str(warehouse))
+    monkeypatch.setenv("DBT_TARGET_PATH", str(tmp_path / "target"))
+    monkeypatch.setenv("DBT_LOG_PATH", str(tmp_path / "logs"))
+
+    snap = source.snapshot(25, 4, 80)
+    # Guarantee an over-89 member with a restricted ZIP prefix and a younger member.
+    elder = snap["members"][0]
+    elder["date_of_birth"] = "1930-05-15"
+    elder["zip_code"] = "03601"
+    younger = snap["members"][1]
+    younger["date_of_birth"] = "1990-05-15"
+    younger["zip_code"] = "10001"
+
+    land(landing, 0, snap)
+    with connect(warehouse) as con:
+        ingest_landing(con, landing)
+        build_silver(con, SALT)
+        run_checks(con)
+
+    result = dbtRunner().invoke([
+        "build", "--project-dir", str(project), "--profiles-dir", str(project),
+    ])
+    assert result.success, result.exception or result.result
+
+    with connect(warehouse) as con:
+        elder_row = con.execute(
+            "SELECT birth_year, age_band, zip3 FROM gold.dim_member WHERE member_token = ?",
+            [tokenize(elder["member_id"], SALT)],
+        ).fetchone()
+        assert elder_row == (None, "65+", "000")
+
+        younger_row = con.execute(
+            "SELECT birth_year, zip3 FROM gold.dim_member WHERE member_token = ?",
+            [tokenize(younger["member_id"], SALT)],
+        ).fetchone()
+        assert younger_row == (1990, "100")
+
+        for mart in (
+            "mart_monthly_paid_by_specialty",
+            "mart_provider_denial_rates",
+            "mart_plan_cost_summary",
+            "mart_clinical_cost_drivers",
+        ):
+            assert con.execute(f"SELECT count(*) FROM gold.{mart}").fetchone()[0] > 0

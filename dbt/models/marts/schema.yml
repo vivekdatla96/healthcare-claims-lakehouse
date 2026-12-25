@@ -3,8 +3,34 @@ version: 2
 models:
   - name: mart_monthly_paid_by_specialty
     description: Monthly billed vs paid by provider specialty.
+    columns:
+      - name: service_month
+        tests: [not_null]
+      - name: specialty
+        tests: [not_null]
+
   - name: mart_provider_denial_rates
     description: Denial rate per provider over adjudicated claims.
     columns:
       - name: provider_npi
         tests: [unique, not_null]
+
+  - name: mart_plan_cost_summary
+    description: Monthly utilization, cost-sharing, and in-network share by point-in-time plan.
+    columns:
+      - name: service_month
+        tests: [not_null]
+      - name: plan_code
+        tests: [not_null]
+      - name: claim_count
+        tests: [not_null]
+
+  - name: mart_clinical_cost_drivers
+    description: Claim volume, denial rate, and paid spend by diagnosis, procedure, and specialty.
+    columns:
+      - name: icd10_code
+        tests: [not_null]
+      - name: cpt_code
+        tests: [not_null]
+      - name: specialty
+        tests: [not_null]
